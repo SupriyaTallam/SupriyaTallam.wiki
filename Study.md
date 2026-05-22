@@ -14,7 +14,7 @@
 
 | # | Topic | Depth Required |
 
-|---|-------|---------------|
+|--|--|--|
 
 | 1 | `head` / `tail` / `tail -f` | Command flags + production usage |
 
