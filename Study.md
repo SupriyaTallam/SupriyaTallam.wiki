@@ -1018,3 +1018,395 @@ Pair this with `.SET MAXERROR 1` configuration baselines at the top of your scri
 It configures standard access rights (Owner: Read/Write/Execute `7`, Group: Read/Write/Execute `7`, Others: Read/Execute `5`) while activating the **Set Group ID (SGID)** special bit (`2`). 
 
 When SGID is enabled on a directory, all files created inside it automatically inherit the group ownership of the *parent directory*, rather than matching the primary group of the individual service account that dropped the file. This is crucial for managing shared processing directories where multiple distinct service accounts need to collaborate on file ingestion.
+
+# Master Practice Bank: 50 Advanced Linux & ETL Scenarios (With Solutions)
+
+---
+
+## Part 1: Massive File Processing & Data Wrangling
+
+**1. The Memory Constraint:** You have a 20GB pipe-delimited file and only 2GB of RAM. How do you sort it by the 3rd column numerically without crashing the server?
+* **Solution:** Use GNU `sort` with external merge-sort flags. Define a maximum memory buffer (`-S`) and a temporary disk directory (`-T`) so it spills to disk safely without hitting Out-Of-Memory (OOM).
+* **Example:**
+  
+```bash
+  sort -t'|' -k3,3n -S 1G -T /data/tmp/ trades_20gb.dat > trades_sorted.dat
+  ```
+
+**2. The Needle in the Haystack:** A downstream system failed on record 5,432,199 of a 100GB text file. How do you extract exactly lines 5,432,000 to 5,432,200 instantly without scanning the whole file?
+* **Solution:** Use `sed` to print the specific range, but crucially, append a `q` (quit) command immediately after the range ends so `sed` stops reading the remaining 90GB of the file.
+* **Example:**
+  
+```bash
+  sed -n '5432000,5432200p; 5432201q' massive_feed.dat > error_window.dat
+  ```
+
+**3. Composite Key Deduplication:** A feed file has no primary key. How do you find and remove duplicate rows based on the combination of Column 1 and Column 4?
+* **Solution:** Use `awk` with an associative array. Concatenate `$1` and `$4` as the array key. `awk` evaluates the post-increment `!seen[...]++` as true only the *first* time it sees a unique key.
+* **Example:**
+  
+```bash
+  awk -F'|' '!seen[$1,$4]++' feed.dat > deduped_feed.dat
+  ```
+
+**4. The Malformed Delimiter:** A CSV uses commas as delimiters, but Column 6 contains free-text comments that occasionally include commas inside double quotes. How do you parse this safely?
+* **Solution:** Standard `awk -F','` breaks on quoted commas. Use GNU `awk`'s `FPAT` (Field Pattern) variable to define what a field *is* (either non-commas or quoted text), rather than what a separator is.
+* **Example:**
+  
+```bash
+  awk -v FPAT='([^,]+)|("[^"]+")' '{print $6}' malformed.csv
+  ```
+
+**5. The Zero-Memory Merge:** You have two 50GB sorted feed files. How do you merge them into a single sorted 100GB file without loading them into memory?
+* **Solution:** Use the `sort -m` (merge) flag. It assumes the inputs are already sorted and simply zips them together line-by-line using $O(1)$ memory.
+* **Example:**
+  
+```bash
+  sort -m -t'|' -k1,1 sorted_A.dat sorted_B.dat > merged_100gb.dat
+  ```
+
+**6. The Hidden Gremlins:** A file transfer from a legacy mainframe introduces non-printable control characters (like `^M` and null bytes). How do you strip all non-ASCII characters?
+* **Solution:** Use `tr` (translate) with complement (`-c`) and delete (`-d`) flags to remove everything that isn't a standard printable ASCII character or standard whitespace.
+* **Example:**
+  
+```bash
+  tr -cd '\11\12\15\40-\176' < mainframe_feed.dat > clean_feed.dat
+  ```
+
+**7. Dynamic File Splitting:** You have a master feed of 10 million rows. Column 2 is the "Country Code". Write a one-liner to split this file into separate files named by country code.
+* **Solution:** Use `awk` to dynamically evaluate the output filename for each row using redirection inside the `awk` script itself.
+* **Example:**
+  
+```bash
+  awk -F'|' '{print $0 >> ($2 "_feed.dat")}' master_feed.dat
+  ```
+
+**8. Cross-Column Arithmetic:** Using `awk`, how do you extract only the rows where the value in Column A is strictly greater than the value in Column B, and output the mathematical difference?
+* **Solution:** Set a conditional pattern block (`$1 > $2`) and execute the arithmetic in the action block.
+* **Example:**
+  
+```bash
+  awk -F',' '$1 > $2 {print $0, "Diff: " $1-$2}' financials.csv
+  ```
+
+**9. Streaming Appends:** How do you append a current system timestamp to the end of every row in a 5GB file without rewriting the file to disk twice?
+* **Solution:** Use `sed -i` for in-place editing, substituting the end-of-line anchor (`$`) with the delimiter and the evaluated shell date command.
+* **Example:**
+  
+```bash
+  sed -i "s/$/|$(date +%s)/" target_feed.dat
+  ```
+
+**10. The BOM Trap:** An incoming UTF-8 file has a Byte Order Mark (BOM) at the beginning, causing the first column header to fail DB validation. How do you detect and remove it?
+* **Solution:** A UTF-8 BOM consists of the hex bytes `EF BB BF`. Use `sed` to strip these specific bytes only if they appear on the very first line (`1s`).
+* **Example:**
+  
+```bash
+  sed -i '1s/^\xEF\xBB\xBF//' input.csv
+  ```
+
+---
+
+## Part 2: System Limits, Infrastructure & Debugging
+
+**11. The Zombie File:** You received a `99% full` alert, deleted a 50GB log file, but `df -h` still shows the disk is 99% full. What happened, and how do you fix it?
+* **Solution:** The file was deleted from the filesystem index, but a running process still has the file descriptor open. The OS won't release the blocks until the process dies or closes the handle. Find the PID using `lsof`, then restart the service or kill the PID.
+* **Example:**
+  
+```bash
+  lsof | grep deleted   # Find the process holding the file
+  kill -9 <PID>         # Kill process to release disk space
+  ```
+
+**12. Argument List Too Long:** You run `rm /data/temp/*` to clear out 3 million tiny temporary files, but the shell throws "Argument list too long". How do you delete them?
+* **Solution:** The shell tries to expand `*` into 3 million strings and passes them to `rm`, exceeding the kernel's `ARG_MAX` buffer. Use `find` with `-delete`, which bypasses the shell argument limit by using underlying `unlink()` system calls.
+* **Example:**
+  
+```bash
+  find /data/temp/ -type f -delete
+  ```
+
+**13. CPU Pinning:** A background ETL script is suddenly consuming 100% of a CPU core. How do you find the exact line of code or system call causing the bottleneck?
+* **Solution:** Use `strace` to attach to the running PID and profile (`-c`) the system calls it is making. This shows exactly what the process is looping on (e.g., failing `read()` calls).
+* **Example:**
+  
+```bash
+  strace -p <PID> -c
+  ```
+
+**14. File Descriptor Exhaustion:** Your parallel script crashes with "Too many open files". How do you check the limit, identify usage, and fix it?
+* **Solution:** Use `ulimit -n` to check the soft limit. Use `lsof` to count active descriptors. To permanently fix, update `/etc/security/limits.conf`.
+* **Example:**
+  
+```bash
+  ulimit -n                  # Check limit
+  lsof -p <PID> | wc -l      # Check current usage
+  ulimit -n 65535            # Temporarily increase for this session
+  ```
+
+**15. The Cron Environment Trap:** Your shell script runs perfectly from the terminal, but fails immediately via `cron`. What is the cause and fix?
+* **Solution:** `cron` executes in a bare-bones environment. It does not source your `~/.bashrc` or `~/.bash_profile`, meaning `$PATH`, Java homes, and DB variables are missing. Explicitly source your profile at the top of the script.
+* **Example:**
+  
+```bash
+  #!/bin/bash
+  source ~/.bash_profile
+  # rest of script...
+  ```
+
+**16. The Locked Resource:** An ETL job hangs because `trades.dat` is locked by another process. How do you find the PID holding the file?
+* **Solution:** Use `fuser` or `lsof` to map the file asset directly to the consuming process ID.
+* **Example:**
+  
+```bash
+  fuser -v /data/incoming/trades.dat
+  ```
+
+**17. The Ghost Port:** A Python data-listener fails to start, claiming Port 8080 is in use, but no obvious process is running. How do you track it down?
+* **Solution:** Use `netstat` or `ss` with the `tulpn` flags (TCP, UDP, Listening, Port numbers, Numeric) to map the port to a PID. Requires `sudo` to see processes owned by other users.
+* **Example:**
+  
+```bash
+  sudo ss -tulpn | grep :8080
+  ```
+
+**18. The OOM Killer:** Your nightly batch job mysteriously vanishes without an error log. Where do you look to prove the Linux Out-Of-Memory (OOM) killer terminated it?
+* **Solution:** The kernel logs OOM sacrifices to the system ring buffer. Query it using `dmesg` or check `/var/log/messages`.
+* **Example:**
+  
+```bash
+  dmesg -T | grep -i "out of memory"
+  ```
+
+**19. Bottleneck Identification:** How can you definitively prove whether your server is currently I/O bound (waiting on slow disks) or CPU bound?
+* **Solution:** Use `iostat` or `top`. Look at the `%wa` (IO-wait) metric. If `%wa` is high (e.g., > 30%), the CPU is idling while waiting for the disk. If `%us` (user) or `%sy` (system) is at 99% and `%wa` is 0%, it's CPU bound.
+* **Example:**
+  
+```bash
+  iostat -x 1 5   # Run 5 reports, 1 second apart
+  ```
+
+**20. Chaos Engineering:** How do you simulate a "Disk Full" scenario for a specific directory to test your script's error handling without affecting the real server?
+* **Solution:** Use `fallocate` to instantly create a massive dummy file that consumes the remaining bytes of a test mount, triggering the `No space left on device` error for downstream scripts.
+* **Example:**
+  
+```bash
+  fallocate -l 50G /data/test_mount/dummy_filler.img
+  ```
+
+---
+
+## Part 3: Grep, Sed, and Pipeline Mastery
+
+**21. The Logical AND:** How do you use `grep` to find lines that contain BOTH "WordA" AND "WordB" in any order?
+* **Solution:** Pipe the output of the first `grep` directly into a second `grep`. This acts as a boolean AND operator across the line buffer.
+* **Example:**
+  
+```bash
+  grep "WordA" application.log | grep "WordB"
+  ```
+
+**22. Multi-line Matching:** How do you search for an error message where the word "Exception" is on one line, and the specific error code is 3 lines below it?
+* **Solution:** Use `grep -A` (After) to grab the context block, then pipe that into another `grep` to find the secondary string within that localized block.
+* **Example:**
+  
+```bash
+  grep -A 3 "Exception" app.log | grep "ErrorCode: 500"
+  ```
+
+**23. Pre-emptive Deletion:** Using `sed`, how do you delete the line *immediately preceding* a line that matches the pattern "ERROR_START"?
+* **Solution:** This is a classic advanced `sed` pattern. Read the Next line (`N`), check if the appended pattern matches `\n.*ERROR_START`. If it does NOT, print the first part (`P`). Then delete the first part (`D`) and loop.
+* **Example:**
+  
+```bash
+  sed -n 'N;/\n.*ERROR_START/!P;D' trace.log
+  ```
+
+**24. JSON in the Shell:** You curl an API and get a JSON response. You don't have `jq` installed. How do you extract the value of the "token" key?
+* **Solution:** Use `grep` with PCRE (`-P`) to leverage positive lookbehinds (`\K`). This matches the key but only prints the value.
+* **Example:**
+  
+```bash
+  grep -oP '"token"\s*:\s*"\K[^"]+' response.json
+  ```
+
+**25. Word Frequency Counter:** Write a pipeline to count the total frequency of every word across 100 text files, ignore case, and print the top 10 most used words.
+* **Solution:** Translate all spaces/punctuation to newlines so every word is on its own line. Sort it, use `uniq -c` to count, then numeric sort in reverse.
+* **Example:**
+  
+```bash
+  cat *.txt | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z' '\n' | sort | uniq -c | sort -rn | head -10
+  ```
+
+**26. Variable Columns:** You have a file where the column count varies (between 5 and 15). Using `awk`, how do you print exactly the *second to last* column of every row?
+* **Solution:** Leverage the internal `NF` (Number of Fields) variable dynamically.
+* **Example:**
+  
+```bash
+  awk '{print $(NF-1)}' variable_schema.dat
+  ```
+
+**27. Single Substitution:** Using `sed`, how do you replace only the *first* occurrence of "DRAFT" with "FINAL" in a file, leaving other occurrences intact?
+* **Solution:** Provide an address range. `0,/DRAFT/` applies the substitution only from line 0 up to the very first line where `DRAFT` is matched.
+* **Example:**
+  
+```bash
+  sed '0,/DRAFT/s//FINAL/' report.txt
+  ```
+
+**28. Regex IP Extraction:** Write a `grep` command to extract all valid IPv4 addresses from a messy web server log.
+* **Solution:** Use Extended Regex (`-E`) and the `-o` flag to print ONLY the matched IP string, not the whole line.
+* **Example:**
+  
+```bash
+  grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' access.log
+  ```
+
+**29. Dual Streaming:** How do you pipe the output of a script into a log file AND simultaneously pipe it into an `awk` command for real-time aggregation?
+* **Solution:** Use process substitution `>()` combined with `tee` to clone the stream.
+* **Example:**
+  
+```bash
+  ./extract.sh | tee extract.log | awk '{sum+=$5} END{print "Total: " sum}'
+  ```
+
+**30. The Hidden Failure:** In `extract.sh | sort | uniq > out.txt`, `extract.sh` fails, but the pipeline returns exit code `0`. How do you capture the failure?
+* **Solution:** Enable `set -o pipefail` at the top of your script. Alternatively, check the internal Bash array `${PIPESTATUS[@]}` which stores the exit code of every command in the last pipeline.
+* **Example:**
+  
+```bash
+  set -o pipefail
+  # OR check later:
+  if [ ${PIPESTATUS[0]} -ne 0 ]; then echo "Extract failed"; fi
+  ```
+
+---
+
+## Part 4: Job Control, Concurrency, and Shell Automation
+
+**31. Safe Concurrency:** How do you prevent a cron job from starting if yesterday's instance of the exact same script is still running?
+* **Solution:** Use the `flock` (file lock) utility to acquire an exclusive lock on a file descriptor. If it fails (`-n` non-blocking), the script exits safely.
+* **Example:**
+  
+```bash
+  exec 9>/var/lock/my_etl.lock
+  if ! flock -n 9; then
+      echo "Previous job still running. Exiting."
+      exit 1
+  fi
+  ```
+
+**32. The "Any" Wait:** You spawn 5 background API jobs. Instead of waiting for ALL of them (`wait`), how do you block the script until *any single one* finishes?
+* **Solution:** In modern Bash (4.3+), use `wait -n`. It halts execution until the very next background child process terminates.
+* **Example:**
+  
+```bash
+  wait -n
+  ```
+
+**33. The Timeout Pattern:** You run a third-party command that occasionally hangs forever. How do you auto-kill it if it takes longer than 300 seconds?
+* **Solution:** Prefix the command with the `timeout` core utility. It sends `SIGTERM` if the threshold is breached.
+* **Example:**
+  
+```bash
+  timeout 300s ./legacy_extraction_tool.sh
+  ```
+
+**34. Secure Credentials:** How do you pass a password to a command-line tool without it showing up in `ps -ef` for other users to steal?
+* **Solution:** Never pass secrets as command-line arguments (`-p password`). Export them as environment variables (which aren't visible in `ps`) or read them securely via a file descriptor.
+* **Example:**
+  
+```bash
+  export PGPASSWORD=$(cat /secure/.db_pass)
+  psql -U etl_user -h db_host -d my_db
+  ```
+
+**35. Orphan Prevention:** If your main ETL script is killed via `kill -9`, its background processes keep running as orphans. How do you prevent this?
+* **Solution:** Use `trap` to catch standard termination signals and kill the `jobs` list. (Note: `kill -9` cannot be trapped, but `SIGTERM` can). To handle `kill -9`, the safest method is invoking processes in a separate Process Group and killing the group.
+* **Example:**
+  
+```bash
+  trap 'kill $(jobs -p)' EXIT SIGINT SIGTERM
+  ```
+
+**36. Distributed Execution:** You have 1,000 files and 4 remote Linux servers. Write a command to distribute the workload evenly via SSH.
+* **Solution:** Use `xargs` with parallel processing (`-P`), passing a subset of arguments (`-n`) to remote nodes via SSH.
+* **Example:**
+  
+```bash
+  cat files.txt | xargs -n 250 -P 4 -I {} ssh etl@server "process_script.sh {}"
+  ```
+
+**37. Exponential Backoff:** Write a shell loop that retries a failing `curl` download up to 5 times, waiting 2s, 4s, 8s, 16s between attempts.
+* **Solution:** Use a `while` loop that multiplies the `$wait` variable by 2 on every failure cycle.
+* **Example:**
+  
+```bash
+  n=0; wait=2
+  while [ $n -lt 5 ]; do
+      curl -f "[http://api.data](http://api.data)" && break
+      sleep $wait
+      wait=$((wait*2))
+      n=$((n+1))
+  done
+  ```
+
+**38. Selective Redirection:** How do you run a script so BOTH stdout and stderr go to a log file, but ONLY stderr prints to the terminal?
+* **Solution:** Use process substitution. Redirect stdout (`>`) to the log, and redirect stderr (`2>`) to a sub-shell running `tee` which appends to the log and spits back to the terminal's stderr.
+* **Example:**
+  
+```bash
+  ./etl_script.sh > run.log 2> >(tee -a run.log >&2)
+  ```
+
+**39. Interactive vs. Batch:** How can a script detect if a human is running it (print colored progress bars) or if `cron` is running it (be completely silent)?
+* **Solution:** Check if File Descriptor 1 (stdout) is bound to a TTY (terminal) using `[ -t 1 ]`.
+* **Example:**
+  
+```bash
+  if [ -t 1 ]; then
+      echo -e "\e[32m[+] Running in Interactive Mode\e[0m"
+  else
+      # Cron mode - silent logging
+      exec > /var/log/silent.log
+  fi
+  ```
+
+**40. Process Pausing:** Your massive sorting job is consuming too much CPU. Instead of killing it, how do you "pause" the process and resume it at 6:00 PM?
+* **Solution:** Send the `SIGSTOP` signal to freeze the process entirely in the kernel scheduler. Send `SIGCONT` to unfreeze it.
+* **Example:**
+  
+```bash
+  kill -STOP <PID>   # Pauses execution instantly
+  kill -CONT <PID>   # Resumes execution exactly where it left off
+  ```
+
+---
+
+## Part 5: Teradata, BTEQ, and Database Integrations
+
+**41. Dynamic SQL Generation:** How do you pass yesterday's business date dynamically from a shell variable into a BTEQ script's `WHERE` clause without hardcoding it?
+* **Solution:** Standard BTEQ does not read shell variables natively. You must inject them using a Shell "Here-Doc" (`<<EOF`) which interpolates variables before passing the text block to BTEQ.
+* **Example:**
+  
+```bash
+  BUS_DATE=$(date -d "yesterday" +%Y-%m-%d)
+  bteq <<EOF !="0)." " "$FLAG"="=" ");"}' "1" "Inserted: "Total "Updated: # $1 $4}' ',' '/Insert '1i 'XXX-XX-' '\n' '^1$') '{print (' (Do (Teradata (Transaction (e.g., (if (it (which * **42. **43. **44. **45. **46. **47. **48. **49. **Example:** **Solution:** **TPT + -1 ... ./run_etl.sh .GOTO .IF .LABEL .LOGON .OS .QUIT; /Update 1 10 100 100GB 2631 4 4) 5-hour 50 60 8 ; <<EOF A Aborted After Applied" Auditing:** Automated BTEQ BTEQ's COUNT(*)` CREATE CSV Column Connection Create DDL DDL? DONE Deadlock Deadlock). Do END EOF ERRORCODE="2631" ERRORCODE` ETL Error Event-Driven Execution:** Export Export:** Extract FLAG="$(bteq" FOR FROM Fast FastLoad FastLoad. Generation:** Given Handling:** High-Speed How IDs. INSERT INTO If Instead Jump Load, Log Masking:** NOT On-the-fly Operator, Parallel Parsing Process Query RETRY_BLOCK Resilience:** Row Rows Run SELECT SELECT` SET SQL SUBSTRING(ssn Scan TABLE TABLE` THEN TPT Teradata Teradata's Transporter)** UPDATE Use Utilize VARCHAR(255),"} Validation:** WAIT_STATE WHERE What When Without You [ ]; `.IF `.OS` `CREATE `DBC.StatsV` `INSERT `SELECT `SUBSTRING` `VARCHAR` `XXX-XX-1234`) ``` ```bash ```sql `awk` `awk`, `cron`, `fastexport` `grep`. `sed`. `while` a accounts an and are as at automatically automation? awk back balance="balance" blip block block-level bottom bteq.log can checkpoint cleanup code collected columns commas completed/ contains control count? ctl daemon data database declare design dictionary do done down drop drops due during ensure every exact exactly execute execution exit explicit export extract failed fails, fastest fastload.log feed.csv fi field. file first flag flag, flat fly footprint for format formats found, from generate grep head headers, how id="5;" id, if immediately in infinite ingestion ins, inserted inserted/updated? intercept internal into invoke is it job just label, layer legacy line, literal load. load? loaded log loop manipulation many masking midway million multiple natively network newlines, not numeric of on on. one opens or output outputs over? parallel parse pings pipe plaintext polling. prefix query query. rapidly rather raw_stg; read rerunning reset resume retry retry? row rows running runs, same screens). script scripting seconds). secure_table sed session sessions. set shell sleep sleep, slow), slowing specific standard start statements. stats status="DONE" step, stg_auto stream-mask string strings strings. system table table) table? tables tables. td_system/user,pass; terminal than that the then this those through throws to tr tracking trade_date="${BUS_DATE}" trades translate trap trapping. trigger true; upd}' use uses using utility, verify via way were when which while will with wrap wrapper written you your {ins="$3}" {print {upd="$3}" | ||> ddl.sql
+  ```
+
+**50. Conditional Archiving:** After an ETL run, how do you write a shell logic block that guarantees the raw source file is gzipped to archive *only if* the Teradata load returned exit code 0, and moved to an `error/` folder otherwise?
+* **Solution:** Evaluate the `$?` variable immediately after the BTEQ/TPT command and use strict boolean branches.
+* **Example:**
+  
+```bash
+  bteq < load.btq
+  if [ $? -eq 0 ]; then
+      gzip -c raw.dat > /archive/raw_$(date +%F).dat.gz && rm raw.dat
+  else
+      mv raw.dat /error_zone/
+      echo "Load failed, file quarantined."
+      exit 1
+  fi
+  ```
+
+```</EOF></PID></PID></PID></PID></PID>
